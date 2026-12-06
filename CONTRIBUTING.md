@@ -8,13 +8,15 @@ evidence.
 
 ## Work records and branches
 
-- GitHub issue intake is for **Bug** reports and **Feature** proposals. Accepted
-  implementation, refactor, maintenance and operations work is recorded as a
-  workspace `repoctl` Task before code changes begin.
-- From the canonical workspace root, create a Task with:
+- GitHub issue intake is for **Bug** reports and **Feature** proposals. Use a
+  workspace `repoctl` Task when implementation, refactor, maintenance or
+  operations work spans sessions or changes hands. A small single-session
+  change does not need a Task solely as an approval gate.
+- From the canonical workspace root, create a Task when that work record is
+  useful:
 
   ```sh
-  ./scripts/repoctl task create "Task title" --start --json
+  ../../git/repoctl/scripts/repoctl --workspace-root . task create "Task title" --start --json
   ```
 
 - Internal SessionPlane development uses the existing canonical `repos/`
