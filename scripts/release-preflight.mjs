@@ -8,6 +8,10 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const signTag = process.argv.includes('--sign-tag');
+// Keep short-lived host authorization out of npm, Git, tests and package scripts.
+const transitToken = signTag && process.argv.includes('--external-signer') ? process.env.BAO_TOKEN : undefined;
+delete process.env.BAO_TOKEN;
 const packageJson = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 const readme = readFileSync(path.join(root, 'README.md'), 'utf8');
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map((value) => Number(value));
@@ -62,6 +66,11 @@ if (process.argv.includes('--emit-build-identity')) {
 }
 
 const tag = `v${version}`;
+const explicitSigner = process.argv.includes('--external-signer');
+if (explicitSigner && (!signTag || !process.env.BAO_ADDR || !process.env.SESSIONPLANE_TRANSIT_KEY ||
+    !process.env.SESSIONPLANE_RELEASE_PUBLIC_KEY)) {
+  throw new Error('An external signer requires --sign-tag, BAO_ADDR, SESSIONPLANE_TRANSIT_KEY and SESSIONPLANE_RELEASE_PUBLIC_KEY');
+}
 
 const status = capture('git', ['status', '--porcelain'], 'git status --porcelain');
 if (status.trim() !== '') {
@@ -120,10 +129,25 @@ try {
     throw new Error('release package is not byte-for-byte reproducible');
   }
   const sha256 = createHash('sha256').update(firstBytes).digest('hex');
+  if (signTag) {
+    const { releaseStatement, signRelease, signHostRelease } = await import('./release-signature.mjs');
+    const statement = releaseStatement(tag, head, firstName, sha256);
+    const signature = explicitSigner
+      ? await signRelease(statement, process.env, transitToken)
+      : await signHostRelease(statement);
+    if (safeGit(['rev-parse', 'HEAD']) !== head ||
+        safeGit(['branch', '--show-current']) !== 'main' ||
+        safeGit(['status', '--porcelain']) !== '') {
+      throw new Error('Source changed during signing');
+    }
+    // Annotation carries the detached artifact signature. Never move or push a tag here.
+    run('git', ['tag', '--no-sign', '-a', '-m', signature, tag, head], 'create release tag');
+  }
   process.stdout.write(
     `${JSON.stringify({
       requestOk: true,
       gate: 'release-preflight',
+      localTagCreated: signTag,
       tag,
       commit: head,
       package: firstName,
