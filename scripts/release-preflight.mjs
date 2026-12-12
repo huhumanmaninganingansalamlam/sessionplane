@@ -10,7 +10,6 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const signTag = process.argv.includes('--sign-tag');
 // Keep short-lived host authorization out of npm, Git, tests and package scripts.
-const transitToken = signTag && process.argv.includes('--external-signer') ? process.env.BAO_TOKEN : undefined;
 delete process.env.BAO_TOKEN;
 const packageJson = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 const readme = readFileSync(path.join(root, 'README.md'), 'utf8');
@@ -66,10 +65,8 @@ if (process.argv.includes('--emit-build-identity')) {
 }
 
 const tag = `v${version}`;
-const explicitSigner = process.argv.includes('--external-signer');
-if (explicitSigner && (!signTag || !process.env.BAO_ADDR || !process.env.SESSIONPLANE_TRANSIT_KEY ||
-    !process.env.SESSIONPLANE_RELEASE_PUBLIC_KEY)) {
-  throw new Error('An external signer requires --sign-tag, BAO_ADDR, SESSIONPLANE_TRANSIT_KEY and SESSIONPLANE_RELEASE_PUBLIC_KEY');
+if (process.argv.slice(2).some(arg => arg !== '--sign-tag')) {
+  throw new Error('Usage: node scripts/release-preflight.mjs [--sign-tag]');
 }
 
 const status = capture('git', ['status', '--porcelain'], 'git status --porcelain');
@@ -130,11 +127,13 @@ try {
   }
   const sha256 = createHash('sha256').update(firstBytes).digest('hex');
   if (signTag) {
-    const { releaseStatement, signRelease, signHostRelease } = await import('./release-signature.mjs');
+    const { releaseStatement, signHostRelease, verifyReleaseSignature } = await import('./release-signature.mjs');
+    const publicKey = capture('gh', ['variable', 'get', 'SESSIONPLANE_RELEASE_PUBLIC_KEY', '--repo',
+      'huhumanmaninganingansalamlam/sessionplane'], 'read repository release public key').trim();
+    if (!publicKey) throw new Error('The repository release public key is missing');
     const statement = releaseStatement(tag, head, firstName, sha256);
-    const signature = explicitSigner
-      ? await signRelease(statement, process.env, transitToken)
-      : await signHostRelease(statement);
+    const signature = await signHostRelease(statement);
+    verifyReleaseSignature(statement, signature, publicKey);
     if (safeGit(['rev-parse', 'HEAD']) !== head ||
         safeGit(['branch', '--show-current']) !== 'main' ||
         safeGit(['status', '--porcelain']) !== '') {

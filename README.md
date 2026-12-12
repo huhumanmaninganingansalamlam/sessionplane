@@ -145,7 +145,7 @@ release after v0.4.113, also complete [signature verification](docs/operations/r
 before installation. The earlier v0.4.113 release has GitHub provenance only.
 
 ```sh
-VERSION=0.4.113
+VERSION=0.4.114
 REPO=huhumanmaninganingansalamlam/sessionplane
 PACKAGE="sessionplane-$VERSION.tgz"
 gh release download "v$VERSION" --repo "$REPO" --pattern "$PACKAGE"

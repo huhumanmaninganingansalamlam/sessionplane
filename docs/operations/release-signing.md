@@ -53,18 +53,13 @@ verify the new fingerprint, update both the host and the Actions repository
 variable `SESSIONPLANE_RELEASE_PUBLIC_KEY`, and retain prior public keys to
 verify historical releases.
 
-An external signer can be selected with `--sign-tag --external-signer`.
-It takes `BAO_ADDR`, `SESSIONPLANE_TRANSIT_KEY`, `SESSIONPLANE_RELEASE_PUBLIC_KEY`,
-optional `SESSIONPLANE_TRANSIT_MOUNT`, `BAO_NAMESPACE` and the signing
-process's short-lived `BAO_TOKEN` or a local auto-auth agent. It never
-loads the default host credential. Use HTTPS or a loopback agent.
-
 ## Create a release
 
 Run `npm run release:preflight` for validation alone. For an approved release
 on the clean reviewed main commit, run
 `node scripts/release-preflight.mjs --sign-tag`. This repeats preflight, asks
-Transit to sign the release statement, verifies the signature locally, and
+Transit to sign the release statement, verifies the signature against the
+independently retrieved repository public key, and
 creates one local annotated tag. Review and push that exact tag through the
 normal publication procedure. A missing pin or mismatched package stops
 publication. Local development, CI and the running Core need no OpenBao access.
