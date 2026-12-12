@@ -4,7 +4,7 @@ import type { SemanticProviderRegistry } from '../providers/semantic-provider-re
 import type { SemanticContextResolver } from './semantic-exact-task-port.ts';
 import { readDecisionPacket, readDecisionEvidencePage } from './decisions/decision-evidence-reader.ts';
 import { requireNoProgressReview, verifyModelIntent, inspectCurrentDecisionNeed } from './decisions/decision-inspector.ts';
-import { refreshDecision, refreshCurrentDecision, scheduleUnsentContinuationReview } from './decisions/decision-refresh.ts';
+import { refreshDecision, refreshCurrentDecision } from './decisions/decision-refresh.ts';
 import { executeTaskDecisionControl } from './decisions/decision-control-executor.ts';
 import { decideCurrentAction, executeProviderDecisionAction } from './decisions/decision-provider-executor.ts';
 
@@ -91,7 +91,6 @@ export class SemanticDecisionGateway {
       inspect: x => this.inspect(x),
       verifyModelIntent: x => this.verifyModelIntent(x),
       refresh: x => this.refresh(x),
-      scheduleUnsentContinuationReview: (a,b,c) => scheduleUnsentContinuationReview(this.#services,a,b,c),
       decideControl: x => executeTaskDecisionControl(this.#services,x),
       decide: x => this.decide(x),
     };

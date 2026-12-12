@@ -122,6 +122,9 @@ export async function executeTaskDecisionControl(services: DecisionServices, inp
             ...(input.stored.packet.requestedModel
               ? { modelIntent: input.stored.packet.requestedModel } : {}),
           });
+          if (packet === null && input.stored.packet.reason === 'managed-continuation-safe-send-unavailable') {
+            scheduleAgentContinuation(services.repository, { ...input, mode: 'reobserve' }, new Date().toISOString());
+          }
           outcome = { kind: 'refresh_required', packet };
           break;
         }

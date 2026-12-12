@@ -1,5 +1,5 @@
 import type { ContinuationServices } from './continuation-services.ts';
-import { CONTINUATION_INTERVAL_MS, CONTINUATION_TIMER_KIND, parseContinuationPolicy } from './continuation-policy.ts';
+import { CONTINUATION_INTERVAL_MS, CONTINUATION_READ_RETRY_MIN_MS, CONTINUATION_TIMER_KIND, parseContinuationPolicy } from './continuation-policy.ts';
 import type { ContinuationPolicy } from './continuation-policy.ts';
 import { armFromAck, rearmReadReview, rearmReview, hasPersistentReadLimit } from './continuation-timers.ts';
 import { readContinuationSnapshot } from './continuation-snapshot.ts';
@@ -70,24 +70,26 @@ export function activateContinuation(services: ContinuationServices, input: {
 export function scheduleAgentContinuation(
   repository: Pick<ContinuationServices['repository'], 'tasks' | 'timers'>,
   input: { taskId: string; clientId: string; attemptId: string;
-    mode: 'wait' | 'resume'; decisionId: string },
+    mode: 'wait' | 'resume' | 'reobserve'; decisionId: string },
   now: string,
 ): TimerRecord | null {
   const full = repository.tasks.readTaskAggregate(input.taskId, input.clientId);
   const latest = full.attempts.filter(row => row.kind !== 'stop').at(-1);
   if (full.task.cancelRequested || full.task.state !== 'working' ||
       full.task.pendingDecisionId !== null || latest?.attemptId !== input.attemptId) {
+    if (input.mode !== 'resume') return null;
     throw new Error('Agent control lost its exact active attempt');
   }
-  // An ordinary wait releases observation. It grants no new continuation.
-  if (input.mode === 'wait' && latest.kind !== 'continuation') return null;
-  const unsent = latest.state === 'planned' && latest.dispatchedAt === null;
+  // Wait and reobserve release observation without granting any new policy.
+  const unsent = latest.kind === 'continuation' && latest.state === 'planned' && latest.dispatchedAt === null;
+  if (input.mode === 'reobserve' && !unsent) return null;
   const source = unsent
     ? full.attempts.find(row => row.sequence === latest.sequence - 1) : latest;
-  if (latest.kind !== 'continuation' || !source || source.kind === 'stop' ||
+  if (!source || source.kind === 'stop' ||
       source.state !== 'acknowledged' || source.acknowledgedAt === null ||
       source.externalTurnId === null ||
       full.results.some(row => row.attemptId === source.attemptId)) {
+    if (input.mode !== 'resume') return null;
     throw new Error('No unanswered ACK for this continuation');
   }
   const context = full.timers.filter(timer =>
@@ -95,15 +97,18 @@ export function scheduleAgentContinuation(
     .map(timer => parseContinuationPolicy(timer.contextJson))
     .findLast(policy => policy?.sourceAttemptId === source.attemptId);
   if (!context || (unsent && latest.content !== context.message)) {
-    if (input.mode === 'wait') return null;
+    if (input.mode !== 'resume') return null;
     throw new Error('No matching approved due for this continuation');
   }
-  const dueAt = input.mode === 'resume' ? now
-    : new Date(Date.parse(now) + context.intervalMs).toISOString();
+  const timerId = 'continuation-agent-' + (input.mode === 'wait' ? 'wait' : 'resume') + ':' + input.decisionId;
+  const existing = full.timers.find(timer => timer.timerId === timerId);
+  if (existing) return existing;
+  const dueAt = input.mode === 'resume' ? now : new Date(Date.parse(now) +
+    (input.mode === 'wait' ? context.intervalMs : CONTINUATION_READ_RETRY_MIN_MS)).toISOString();
   const policy = input.mode === 'resume' ? { ...context, stagnationSince: now } : context;
   return repository.timers.scheduleTaskTimer({
     taskId: input.taskId, clientId: input.clientId,
-    timerId: 'continuation-agent-' + input.mode + ':' + input.decisionId,
+    timerId,
     kind: CONTINUATION_TIMER_KIND, dueAt, contextJson: JSON.stringify(policy),
   });
 }
