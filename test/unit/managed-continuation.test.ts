@@ -10,6 +10,10 @@ import {
   ManagedContinuationService,
 } from '../../src/core/managed-continuation.ts';
 import { DurableTaskKernel } from '../../src/core/durable-task-kernel.ts';
+import { scheduleAgentContinuation } from '../../src/core/continuation/continuation-effects.ts';
+import { SemanticDecisionGateway } from '../../src/core/semantic-decision-gateway.ts';
+import { SemanticProviderRegistry } from '../../src/providers/semantic-provider-registry.ts';
+import { createTaskResumeHandler } from '../../src/core/runtime/wire-task-resume.ts';
 import type {
   ExactSendIntent, ExactTaskProviderPort, ExactTurnQuery,
   RecoveryOutcome, FinalObservation, SendOutcome,
@@ -154,6 +158,77 @@ function fixture(t: TestContext) {
   };
 }
 
+for (const scenario of ['resume', 'wait', 'late-final', 'rate-limit', 'schedule-failure'] as const) {
+  test('agent control for unsent approved Continue: ' + scenario, async t => {
+    const env = fixture(t);
+    env.startTask('task-a', 'main');
+    await env.ack('task-a');
+    const task = { taskId: 'task-a', clientId: 'alice' };
+    const sourceAttemptId = 'initial:task-a';
+    const plannedId = 'managed-continuation:' + sourceAttemptId;
+    const service = env.createService(async input => { await gateway.requireNoProgressReview(input); });
+    const gateway = new SemanticDecisionGateway({
+      repository: env.store, providers: new SemanticProviderRegistry([]),
+      resolveContext: () => { throw new Error('page unavailable'); },
+      onTaskResumed: createTaskResumeHandler({
+        repository: env.store, kernel: env.kernel, managedContinuation: service,
+      }),
+    });
+    service.activate({ ...task, sourceAttemptId, approvalRef: 'approved', message: '계속' });
+    env.fake.blocked.add(task.taskId);
+    env.now = START + CONTINUATION_INTERVAL_MS;
+    await service.tick();
+    const packet = gateway.get(task.taskId, task.clientId)!;
+    assert.equal(packet.reason, 'managed-continuation-safe-send-unavailable');
+    const mode = scenario === 'wait' ? 'wait' : 'resume';
+    const actionRef = packet.controls.find(c => c.purpose === mode)!.actionRef;
+    const choice = { ...task, decisionId: packet.decisionId, actionRef, requestId: 'recover' };
+    const full = () => env.store.tasks.readTaskAggregate(task.taskId, task.clientId);
+    assert.equal(full().attempts.at(-1)!.attemptId, plannedId);
+    assert.equal(env.fake.sends.length, 1);
+    env.fake.blocked.clear();
+    if (scenario === 'late-final') env.fake.pendingInitialFinals.delete(sourceAttemptId);
+    if (scenario === 'rate-limit') {
+      env.fake.pending429Finals.add(sourceAttemptId);
+      env.fake.pending429NextCheckAt = new Date(env.now + 90_000).toISOString();
+    }
+    if (scenario === 'schedule-failure') {
+      env.store.timers.scheduleTaskTimer = () => { throw new Error('timer write refused'); };
+    }
+    const outcome = await gateway.decideCurrent(choice);
+    assert.deepEqual(await gateway.decideCurrent(choice), outcome);
+    if (scenario === 'schedule-failure') {
+      assert.equal(outcome.kind, 'uncertain');
+      assert.equal(full().task.pendingDecisionId, choice.decisionId);
+      assert.equal(full().decisions.at(-1)!.actionConsumed, false);
+      assert.equal(env.fake.sends.length, 1);
+      return;
+    }
+    assert.deepEqual(outcome, { kind: 'performed',
+      effect: mode === 'resume' ? 'task_resumed' : 'observation_resumed' });
+    if (scenario === 'late-final') {
+      assert.equal(full().task.state, 'completed');
+      assert.equal(env.fake.sends.length, 1);
+      return;
+    }
+    if (scenario === 'wait' || scenario === 'rate-limit') {
+      const delay = scenario === 'wait' ? CONTINUATION_INTERVAL_MS : 90_000;
+      assert.equal(env.fake.sends.length, 1);
+      const pending = full().timers.filter(row => row.status === 'pending');
+      assert.equal(pending.length, 1);
+      assert.equal(Date.parse(pending[0]!.dueAt), env.now + delay);
+      env.now += delay;
+      env.fake.pending429Finals.clear();
+      env.reopen();
+      await env.createService().tick();
+    }
+    assert.deepEqual(env.fake.sends.map(s => s.attemptId), [sourceAttemptId, plannedId]);
+    assert.equal(full().attempts.length, 2);
+    assert.equal(full().attempts.at(-1)!.state, 'acknowledged');
+    assert.equal(env.fake.observedFinalAttemptIds.at(-1), sourceAttemptId);
+  });
+}
+
 test('approved exact ACK schedules one due at 20m, no client wait, no repeated POST', async t => {
   const env = fixture(t);
   env.startTask('task-a', 'main');
@@ -255,10 +330,10 @@ test('explicit stagnation duration hands repeated no-progress to the agent and r
   assert.equal(env.fake.sends.length, 3,
     'the explicit review boundary does not itself authorize another Continue');
 
-  service.resumeAfterAgentDecision({
-    taskId: 'task-a', clientId: 'alice',
+  scheduleAgentContinuation(env.store, {
+    taskId: 'task-a', clientId: 'alice', decisionId: 'review-3',
     attemptId: 'managed-continuation:task-a:3', mode: 'resume',
-  });
+  }, new Date(env.now).toISOString());
   const resumed = await service.tick();
   assert.equal(resumed.dispatchesAttempted, 1);
   assert.equal(env.fake.sends.length, 4);

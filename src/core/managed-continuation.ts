@@ -1,6 +1,6 @@
 import type { DurableTaskKernel } from './durable-task-kernel.ts';
 import type { KernelStores, TimerRecord } from '../storage/kernel/create-kernel-stores.ts';
-import { activateContinuation, resumeAfterAgentDecision } from './continuation/continuation-effects.ts';
+import { activateContinuation } from './continuation/continuation-effects.ts';
 import { runContinuationTick } from './continuation/continuation-scheduler.ts';
 import type { ContinuationServices, ContinuationReviewReport, ContinuationAgentReviewInput } from './continuation/continuation-services.ts';
 export { CONTINUATION_INTERVAL_MS, CONTINUATION_READ_RETRY_MIN_MS, CONTINUATION_DUE_READ_RESERVATION_MS } from './continuation/continuation-policy.ts';
@@ -14,7 +14,7 @@ export class ManagedContinuationService {
   #active: Promise<ContinuationReviewReport> | null = null;
   #closed = false;
 
-constructor(input: {
+  constructor(input: {
     repository: Pick<KernelStores, 'projects' | 'tasks' | 'attempts' | 'timers' | 'scans'>;
     kernel: DurableTaskKernel;
     now?: () => Date;
@@ -52,12 +52,6 @@ constructor(input: {
     approvalRef: string; message: string; agentReviewAfterMs?: number;
   }): TimerRecord {
     return activateContinuation(this.#services, input);
-  }
-
-  resumeAfterAgentDecision(input: {
-    taskId: string; clientId: string; attemptId: string; mode: 'wait' | 'resume';
-  }): TimerRecord {
-    return resumeAfterAgentDecision(this.#services, input);
   }
 
   start(pollMs = 30_000): void {

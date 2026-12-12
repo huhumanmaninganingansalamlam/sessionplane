@@ -845,6 +845,13 @@ test('agent resume control resolves the same Task and triggers Core progress exa
     taskId: 'task-1', clientId: 'alice', attemptId: 'continue-1',
     externalTurnId: 'continue-turn-1',
   });
+  env.store.timers.scheduleTaskTimer({
+    taskId: 'task-1', clientId: 'alice', timerId: 'continuation-due:continue-1',
+    kind: 'continuation_due', dueAt: new Date(Date.now() - 1_000).toISOString(),
+    contextJson: JSON.stringify({ contract: 'approved_continuation_v1',
+      approvalRef: 'approved', message: '계속', intervalMs: 1_200_000, sourceAttemptId: 'continue-1' }),
+  });
+  env.store.timers.claimDueTaskTimers(new Date().toISOString());
   const resumed: string[] = [];
   const adapter = new FakeSemanticAdapter(env.store);
   const gateway = env.getGateway(adapter, async input => { resumed.push(input.mode); });
