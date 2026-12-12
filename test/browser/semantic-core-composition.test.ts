@@ -8,6 +8,8 @@ import test from 'node:test';
 import { resolveConfig } from '../../src/config.ts';
 import { callRpc } from '../../src/cli/client.ts';
 import { createSemanticCoreRuntime } from '../../src/core/semantic-core-runtime.ts';
+import { createPageRecovery } from '../../src/core/runtime/restore-exact-pages.ts';
+import { verifyRenderedChatGptTurn } from '../../src/providers/chatgpt/message-dom.ts';
 import { buildDecisionEnvelopeV2 } from '../../src/core/decisions/decision-envelope.ts';
 import { PublicTaskPreparationService } from '../../src/core/public-task-preparation.ts';
 import { PageBindingRepository } from '../../src/storage/page-binding-repository.ts';
@@ -861,9 +863,9 @@ test('Core-owned approved 20-minute continuation sends one exact POST without a 
       sessionId: session.sessionId, teamBriefVersion: 0, promptHash: sha('Root question'),
     });
     const owned = await core.browserOwner!.createPage();
-    const page = owned.page;
+    let page = owned.page;
     let postedContinuation = false;
-    await page.route('https://chatgpt.com/**', route => {
+    await page.context().route('https://chatgpt.com/**', route => {
       if (route.request().method() === 'POST') {
         postedContinuation = true;
         return route.fulfill({ status: 202, contentType: 'application/json', body: '{}' });
@@ -936,6 +938,37 @@ test('Core-owned approved 20-minute continuation sends one exact POST without a 
       taskId: 'managed-task', clientId, attemptId: 'managed-original',
       externalTurnId: 'turn-root',
     });
+
+    // Chrome assigned a new target to the same conversation after a restart.
+    await page.close();
+    const replacement = await core.browserOwner!.createPage();
+    page = replacement.page;
+    await page.goto('https://chatgpt.com/c/managed-conversation');
+    assert.notEqual(replacement.binding.targetId, bound.targetId);
+    assert.ok(repository.scans.readPageRecoveryAnchor({
+      taskId: 'managed-task', projectId: team.teamId, slotId,
+      slotRevision: 1, providerConversationId: 'managed-conversation',
+    }));
+    core.database.raw.prepare(
+      'INSERT INTO kernel_public_task_policies(task_id,policy_json,input_sha256,accepted_revision,created_at) VALUES(?,?,?,?,?)',
+    ).run('managed-task', JSON.stringify({ enabled: false }), 'fixture', 1, new Date().toISOString());
+    const recovery = createPageRecovery({
+      repository, teamDirectory: core.teamDirectory, pageRegistry: core.pageRegistry,
+      pageBindings: core.pageBindings, actorScheduler: core.actorScheduler,
+      chatgptUrl: 'https://chatgpt.com', verifyRenderedTurn: verifyRenderedChatGptTurn,
+    }, core.config.browserLaunchTimeoutMs);
+    const user = page.locator('[data-message-id="user-root"]');
+    await user.evaluate(e => { e.textContent = 'Different question'; });
+    assert.deepEqual(await recovery.restore(), {
+      scanned: 1, rebound: 0, held: 1, reasons: { rendered_turn: 1 },
+    });
+    await user.evaluate(e => { e.textContent = 'Root question'; });
+    assert.deepEqual(await recovery.retry(), { scanned: 1, rebound: 1, held: 0, reasons: {} });
+    assert.equal(recovery.retry(), null);
+    core.database.raw.prepare('DELETE FROM kernel_public_task_policies WHERE task_id=?').run('managed-task');
+    assert.equal(core.teamDirectory.getCurrentSession(team.teamId, slotId).pageKey, replacement.binding.pageKey);
+    assert.equal(postedContinuation, false);
+
     const payload = {
       id: 'managed-conversation', current_node: 'assistant-managed',
       mapping: {

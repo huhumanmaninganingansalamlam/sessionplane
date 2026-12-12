@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { BrowserOwner } from './browser/browser-owner.ts';
 import { PageMutationMutex } from './browser/page-mutex.ts';
 import { PageRegistry } from './browser/page-registry.ts';
+import { verifyRenderedChatGptTurn } from './providers/chatgpt/message-dom.ts';
 import { prepareRuntimeDirectories, resolveConfig, type SessionPlaneConfig } from './config.ts';
 import { getSystemHealth } from './core/health.ts';
 import { TeamDirectory } from './core/team-directory.ts';
@@ -26,7 +27,8 @@ import { PageBindingRepository } from './storage/page-binding-repository.ts';
 import { ReceiptRepository } from './storage/receipt-repository.ts';
 import { ProbeBudgetRepository } from './storage/probe-budget-repository.ts';
 import { RuntimeMetrics } from './telemetry/metrics.ts';
-import { createSemanticCoreRuntime, restoreSemanticPageBindings, type SemanticCoreRuntime } from './core/semantic-core-runtime.ts';
+import { createSemanticCoreRuntime, type SemanticCoreRuntime } from './core/semantic-core-runtime.ts';
+import { createPageRecovery } from './core/runtime/restore-exact-pages.ts';
 import type { DurableTaskKernel } from './core/durable-task-kernel.ts';
 import type { SemanticTaskArtifactReader } from './core/semantic-task-artifact-reader.ts';
 import type { SemanticProviderRegistry } from './providers/semantic-provider-registry.ts';
@@ -143,13 +145,13 @@ export async function startCore(options: StartCoreOptions = {}): Promise<CoreSer
     max429BackoffMs: config.probeMax429BackoffMs,
     metrics,
   });
-  const rebindSemanticPages = async () => restoreSemanticPageBindings({
+  const pageRecovery = createPageRecovery({
     repository: semanticTaskRepository, teamDirectory, pageRegistry, pageBindings,
-    actorScheduler, chatgptUrl: config.chatgptUrl,
-  });
+    actorScheduler, chatgptUrl: config.chatgptUrl, verifyRenderedTurn: verifyRenderedChatGptTurn,
+  }, config.browserLaunchTimeoutMs);
   try {
     if (browserOwner !== null) {
-      const report = await rebindSemanticPages();
+      const report = await pageRecovery.restore();
       if (report.scanned > 0) logger.info('semantic.page-rebind', report);
     }
   } catch (error) {
@@ -203,8 +205,9 @@ export async function startCore(options: StartCoreOptions = {}): Promise<CoreSer
     if (browserRecovery !== null) return browserRecovery;
     browserRecovery = (async () => {
       if (browserOwner === null) throw new Error('Browser owner is disabled');
+      await pageRecovery.drain();
       const browser = await browserOwner.restart();
-      const report = await rebindSemanticPages();
+      const report = await pageRecovery.restore();
       return { browser, recovery: report };
     })().finally(() => {
       browserRecovery = null;
@@ -214,6 +217,16 @@ export async function startCore(options: StartCoreOptions = {}): Promise<CoreSer
   const browserRecoveryTimer = browserOwner === null ? null : setInterval(() => {
     if (closed || browserRecovery !== null || maintenance.paused) return;
     const state = browserOwner.status.state;
+    if (state === 'ready') {
+      const retry = pageRecovery.retry();
+      if (retry) {
+        const release = maintenance.enter();
+        void retry.then(report => {
+          if (report.rebound > 0) logger.info('semantic.page-rebind.retry', report);
+        }).catch(() => logger.warn('semantic.page-rebind.retry-failed', {})).finally(release ?? undefined);
+      }
+      return;
+    }
     // A disconnect is a new recovery event. A failed launch is an error, not
     // another disconnect: retrying it on every tick churns processes/profiles.
     // Keep the original failure visible until explicit browser recovery.
@@ -265,6 +278,7 @@ export async function startCore(options: StartCoreOptions = {}): Promise<CoreSer
       maintenance.resume();
       if (browserRecoveryTimer !== null) clearInterval(browserRecoveryTimer);
       await browserRecovery?.catch(() => undefined);
+      await pageRecovery.drain();
       await rpcServer.close();
       await browserOwner?.close();
       actorScheduler.close();
