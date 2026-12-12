@@ -37,7 +37,6 @@ export interface DecisionServices {
   inspect(input: InspectInput): Promise<AgentDecisionPacket | null>;
   verifyModelIntent(input: ModelIntentInput): Promise<boolean>;
   refresh(input: RefreshInput): Promise<AgentDecisionPacket | null>;
-  scheduleUnsentContinuationReview(taskId: string, clientId: string, decisionId: string): void;
   decideControl(input: DecisionControlInput): Promise<AgentDecisionOutcome>;
   decide(input: DecideInput): Promise<AgentDecisionOutcome>;
 }

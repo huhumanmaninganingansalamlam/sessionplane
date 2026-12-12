@@ -8,6 +8,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const signTag = process.argv.includes('--sign-tag');
+// Keep short-lived host authorization out of npm, Git, tests and package scripts.
+delete process.env.BAO_TOKEN;
 const packageJson = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 const readme = readFileSync(path.join(root, 'README.md'), 'utf8');
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map((value) => Number(value));
@@ -62,6 +65,9 @@ if (process.argv.includes('--emit-build-identity')) {
 }
 
 const tag = `v${version}`;
+if (process.argv.slice(2).some(arg => arg !== '--sign-tag')) {
+  throw new Error('Usage: node scripts/release-preflight.mjs [--sign-tag]');
+}
 
 const status = capture('git', ['status', '--porcelain'], 'git status --porcelain');
 if (status.trim() !== '') {
@@ -120,10 +126,27 @@ try {
     throw new Error('release package is not byte-for-byte reproducible');
   }
   const sha256 = createHash('sha256').update(firstBytes).digest('hex');
+  if (signTag) {
+    const { releaseStatement, signHostRelease, verifyReleaseSignature } = await import('./release-signature.mjs');
+    const publicKey = capture('gh', ['variable', 'get', 'SESSIONPLANE_RELEASE_PUBLIC_KEY', '--repo',
+      'huhumanmaninganingansalamlam/sessionplane'], 'read repository release public key').trim();
+    if (!publicKey) throw new Error('The repository release public key is missing');
+    const statement = releaseStatement(tag, head, firstName, sha256);
+    const signature = await signHostRelease(statement);
+    verifyReleaseSignature(statement, signature, publicKey);
+    if (safeGit(['rev-parse', 'HEAD']) !== head ||
+        safeGit(['branch', '--show-current']) !== 'main' ||
+        safeGit(['status', '--porcelain']) !== '') {
+      throw new Error('Source changed during signing');
+    }
+    // Annotation carries the detached artifact signature. Never move or push a tag here.
+    run('git', ['tag', '--no-sign', '-a', '-m', signature, tag, head], 'create release tag');
+  }
   process.stdout.write(
     `${JSON.stringify({
       requestOk: true,
       gate: 'release-preflight',
+      localTagCreated: signTag,
       tag,
       commit: head,
       package: firstName,

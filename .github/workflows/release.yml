@@ -76,6 +76,18 @@ jobs:
           cmp "$RUNNER_TEMP/release-pack/$package" "$RUNNER_TEMP/repro-pack/$repro_package"
           ( cd "$RUNNER_TEMP/release-pack" && sha256sum "$package" > "$package.sha256" )
           echo "package=$RUNNER_TEMP/release-pack/$package" >> "$GITHUB_OUTPUT"
+      - name: Verify host release signature against the rebuilt package
+        shell: bash
+        env:
+          SESSIONPLANE_RELEASE_PUBLIC_KEY: ${{ vars.SESSIONPLANE_RELEASE_PUBLIC_KEY }}
+          PACKAGE: ${{ steps.pack.outputs.package }}
+        run: |
+          set -euo pipefail
+          ref="refs/tags/$GITHUB_REF_NAME"
+          test "$(git cat-file -t "$ref")" = tag
+          test "$(git rev-parse "$ref^{commit}")" = "$GITHUB_SHA"
+          git for-each-ref --format='%(contents)' "$ref" |
+            node scripts/release-signature.mjs verify-tag "$PACKAGE" "$GITHUB_REF_NAME" "$GITHUB_SHA"
       - name: Smoke test release package
         env:
           PACKAGE: ${{ steps.pack.outputs.package }}
@@ -94,6 +106,7 @@ jobs:
           path: |
             ${{ steps.pack.outputs.package }}
             ${{ steps.pack.outputs.package }}.sha256
+            ${{ steps.pack.outputs.package }}.sig
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -122,6 +135,7 @@ jobs:
           test -n "$package"
           checksum="$package.sha256"
           test -f "$checksum"
+          test -s "$package.sig"
           (
             cd "$(dirname "$package")"
             sha256sum -c "$(basename "$checksum")"
@@ -140,7 +154,7 @@ jobs:
           CHECKSUM: ${{ steps.payload.outputs.checksum }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
-            "$PACKAGE" "$CHECKSUM" \
+            "$PACKAGE" "$CHECKSUM" "$PACKAGE.sig" \
             --verify-tag \
             --generate-notes \
             --title "SessionPlane $GITHUB_REF_NAME"

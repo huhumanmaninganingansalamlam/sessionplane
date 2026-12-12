@@ -3,6 +3,7 @@ import type { AgentDecisionPacket, AgentDecisionOutcome } from '../semantic-deci
 import { parseDecisionEnvelope, reconcilePendingDecisionV1 } from './decision-envelope.ts';
 import { parseDecisionReceiptRecord } from './decision-result-receipt.ts';
 import type { DecisionServices } from './decision-services.ts';
+import { scheduleAgentContinuation } from '../continuation/continuation-effects.ts';
 
 export async function refreshDecision(services: DecisionServices, input: {
     taskId: string; clientId: string; attemptId: string; decisionId: string;
@@ -144,7 +145,8 @@ export async function refreshCurrentDecision(services: DecisionServices, input: 
         });
       }
       if (next === null && original.packet.reason === 'managed-continuation-safe-send-unavailable') {
-        services.scheduleUnsentContinuationReview(input.taskId, input.clientId, input.decisionId);
+        scheduleAgentContinuation(services.repository, { ...input,
+          attemptId: original.attemptId, mode: 'reobserve' }, new Date().toISOString());
       }
       return { kind: 'refresh_required', packet: next };
     }
@@ -170,7 +172,8 @@ export async function refreshCurrentDecision(services: DecisionServices, input: 
       const next = await services.refresh({ ...input, attemptId: original.attemptId,
         modelChoice: transientRootObservation });
       if (next === null && original.packet.reason === 'managed-continuation-safe-send-unavailable') {
-        services.scheduleUnsentContinuationReview(input.taskId, input.clientId, input.decisionId);
+        scheduleAgentContinuation(services.repository, { ...input,
+          attemptId: original.attemptId, mode: 'reobserve' }, new Date().toISOString());
       }
       return { kind: 'refresh_required', packet: next };
     } catch (error) {
@@ -186,34 +189,4 @@ export async function refreshCurrentDecision(services: DecisionServices, input: 
       }
       throw error;
     }
-  }
-
-export function scheduleUnsentContinuationReview(services: DecisionServices, taskId: string, clientId: string, decisionId: string): void {
-    const full = services.repository.tasks.readTaskAggregate(taskId, clientId);
-    if (full.task.cancelRequested || full.task.state !== 'working' ||
-        full.task.pendingDecisionId !== null) return;
-    const latest = full.attempts.filter(attempt => attempt.kind !== 'stop').at(-1);
-    if (latest?.kind !== 'continuation' || latest.state !== 'planned' ||
-        latest.dispatchedAt !== null) return;
-    const source = full.attempts.find(row => row.sequence === latest.sequence - 1);
-    if (source?.state !== 'acknowledged' || source.externalTurnId === null ||
-        full.results.some(row => row.attemptId === source.attemptId)) return;
-    const timerId = 'continuation-agent-resume:' + decisionId;
-    if (full.timers.some(row => row.timerId === timerId)) return;
-    const original = full.timers.find(timer => {
-      if (timer.kind !== 'continuation_due') return false;
-      try {
-        const context: unknown = JSON.parse(timer.contextJson);
-        return context !== null && typeof context === 'object' &&
-          (context as { contract?: unknown; sourceAttemptId?: unknown }).contract ===
-            'approved_continuation_v1' &&
-          (context as { sourceAttemptId?: unknown }).sourceAttemptId === source.attemptId;
-      } catch { return false; }
-    });
-    if (!original) return; // A packet alone does not invent authorization.
-    services.repository.timers.scheduleTaskTimer({
-      taskId, clientId, timerId, kind: 'continuation_due',
-      dueAt: new Date(Date.now() + 30_000).toISOString(),
-      contextJson: original.contextJson,
-    });
   }

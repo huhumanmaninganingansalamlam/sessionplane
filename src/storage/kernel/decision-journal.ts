@@ -152,6 +152,26 @@ export class DecisionJournal {
     });
   }
 
+  /** Commit control, timer and replay receipt together. No provider I/O here. */
+  resolveObservationControl(input: {
+    taskId: string; clientId: string; decisionId: string; requestId: string;
+    actionRef: string; outcomeJson: string;
+  }, schedule: (now: string) => void): void {
+    this.#context.database.transaction(() => {
+      this.resolveDecision({
+        ...input, resolutionJson: JSON.stringify({
+          kind: 'semantic_action', requestId: input.requestId,
+          actionRef: input.actionRef, input: null,
+        }),
+      });
+      if (!this.consumeDecisionAction(input.taskId, input.clientId, input.decisionId)) {
+        throw new Error('Observation control already consumed');
+      }
+      schedule(this.#context.now());
+      this.recordDecisionOutcome({ ...input, inputValue: null });
+    });
+  }
+
   resolveDecision(input: {
     taskId: string;
     clientId: string;

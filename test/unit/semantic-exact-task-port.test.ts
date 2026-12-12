@@ -8,6 +8,7 @@ import test from 'node:test';
 import { DurableTaskKernel } from '../../src/core/durable-task-kernel.ts';
 import { SemanticExactTaskPort } from '../../src/core/semantic-exact-task-port.ts';
 import { restoreSemanticPageBindings } from '../../src/core/semantic-core-runtime.ts';
+import { createPageRecovery } from '../../src/core/runtime/restore-exact-pages.ts';
 import type { ExactSendIntent, ExactTurnQuery } from '../../src/core/durable-task-kernel.ts';
 import type {
   SemanticActRequest, SemanticActResult, SemanticDispatchEvidence,
@@ -624,7 +625,7 @@ function fixture(options: FixtureOptions = {}) {
   const url = options.liveUrl ??
     (liveConversationId === null ? 'https://chatgpt.com/' : `https://chatgpt.com/c/${liveConversationId}`);
   const page = {
-    pageKey: 'new-controller-page', targetId, url,
+    pageKey: 'new-controller-page', targetId, url, bindingEpoch: 1,
     conversationId: liveConversationId,
     sessionId: null as string | null, generation: null as number | null,
     state: 'unbound', expectedConversationId: null as string | null,
@@ -634,7 +635,10 @@ function fixture(options: FixtureOptions = {}) {
     [{ ...page, pageKey: 'conflicting-page' }] : [];
   const pageRegistry = {
     listBindings() { return [page, ...duplicates]; },
-    refreshPage() { return { ...page }; },
+    refreshPage(key: string) {
+      if (key !== page.pageKey) throw new Error('foreign target');
+      return { ...page };
+    },
     findByConversation(id: string) {
       return [page, ...duplicates].filter(binding => binding.conversationId === id);
     },
@@ -704,11 +708,75 @@ function fixture(options: FixtureOptions = {}) {
   return { input: input as unknown as Parameters<typeof restoreSemanticPageBindings>[0], actions };
 }
 
-test('Core adoption restores only the original native target and exact canonical conversation', async () => {
+test('Core adoption restores the original native target and exact canonical conversation', async () => {
   const { input, actions } = fixture({ terminalSession: true });
   const report = await restoreSemanticPageBindings(input);
   assert.deepEqual(report, { scanned: 1, rebound: 1, held: 0 });
   assert.deepEqual(actions, ['bind-exact-conversation', 'record-new-page-key']);
+});
+
+test('replacement target needs one exact acknowledged user turn and stable ownership', async () => {
+  for (const scenario of ['match', 'wrong-turn', 'duplicate', 'different-generation',
+    'canceled-during-read', 'navigated', 'old-target-live', 'unknown-root', 'foreign-target']) {
+    const { input, actions } = fixture({ liveTargetId: 'new-target',
+      ...(scenario === 'unknown-root' ? { conversationId: null } : {}) });
+    let active = true;
+    const anchor = { sessionId: 'session-exact', generation: 4,
+      messageId: 'message-1', turnId: 'turn-1', textHash: hash('original') };
+    Object.assign(input.repository.scans, {
+      readPageRecoveryAnchor: () => active ? {
+        ...anchor, generation: scenario === 'different-generation' ? 5 : 4,
+      } : null,
+    });
+    const page = input.pageRegistry.listBindings()[0]!;
+    const other = { ...page, pageKey: 'other-page', targetId: 'second-target' };
+    if (scenario === 'duplicate') {
+      Object.assign(input.pageRegistry, { findByConversation: () => [page, other] });
+    }
+    if (scenario === 'old-target-live') {
+      Object.assign(input.pageRegistry, { listBindings: () => [page,
+        { ...other, targetId: 'native-target-123', conversationId: 'other' }] });
+    }
+    Object.assign(input.pageBindings, { hasCurrentTargetOwner: () => scenario === 'foreign-target' });
+    Object.assign(input.pageRegistry, { pageForObservation: () => ({}) });
+    const report = await restoreSemanticPageBindings({
+      ...input, verifyRenderedTurn: async (_page, expected) => {
+        assert.deepEqual(expected, anchor);
+        if (scenario === 'canceled-during-read') active = false;
+        if (scenario === 'navigated') Object.assign(page, { bindingEpoch: 9 });
+        return scenario !== 'wrong-turn';
+      },
+    });
+    assert.equal(report.rebound, scenario === 'match' ? 1 : 0, scenario);
+    assert.deepEqual(actions, scenario === 'match'
+      ? ['bind-exact-conversation', 'record-new-page-key'] : [], scenario);
+  }
+});
+
+test('only held Tasks retry during browser launch, then stop on match or timeout', async () => {
+  for (const expired of [false, true]) {
+    const { input, actions } = fixture({ liveTargetId: 'new-target' });
+    Object.assign(input.repository.scans, { readPageRecoveryAnchor: () => ({
+      sessionId: 'session-exact', generation: 4, messageId: 'message-1',
+      turnId: 'turn-1', textHash: hash('original'),
+    }) });
+    Object.assign(input.pageBindings, { hasCurrentTargetOwner: () => false });
+    Object.assign(input.pageRegistry, { pageForObservation: () => ({}) });
+    let mounted = false;
+    let now = 0;
+    const recovery = createPageRecovery({ ...input, verifyRenderedTurn: async () => mounted },
+      30_000, () => now);
+    assert.deepEqual(await recovery.restore(), {
+      scanned: 1, rebound: 0, held: 1, reasons: { rendered_turn: 1 },
+    });
+    mounted = true;
+    now = expired ? 31_000 : 5_000;
+    const retry = recovery.retry();
+    assert.equal(recovery.retry(), null);
+    assert.equal((await retry)?.rebound, expired ? undefined : 1);
+    assert.equal(recovery.retry(), null);
+    assert.equal(actions.length, expired ? 0 : 2);
+  }
 });
 
 test('a root POST without canonical ACK remains a read-only candidate on the retained target', async () => {
@@ -728,7 +796,7 @@ test('a retained unsubmitted root is reserved without opening or navigating a pa
   assert.deepEqual(actions, ['reserve-original-root', 'record-new-page-key']);
 });
 
-test('a changed native target, foreign conversation or duplicate target is held without mutation', async () => {
+test('a replacement without turn evidence, foreign conversation or duplicate target is held', async () => {
   for (const options of [
     { liveTargetId: 'different-target' },
     { liveConversationId: 'foreign-conversation' },

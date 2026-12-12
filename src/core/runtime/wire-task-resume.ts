@@ -32,9 +32,8 @@ export function createTaskResumeHandler(services: {
 }): ResumeTaskHandler {
   const { repository, kernel, managedContinuation } = services;
   return async ({ taskId, clientId, attemptId, mode }) => {
-    if (mode === 'wait' || mode === 'resume') {
-      managedContinuation.resumeAfterAgentDecision({ taskId, clientId, attemptId, mode });
-    }
+    // The decision transaction has already committed the due timer.
+    // Only the Core tick can recheck FINAL and authorize dispatch.
     if (mode === 'provider_effect') {
       const full = repository.tasks.readTaskAggregate(taskId, clientId);
       const attempt = full.attempts.find(row => row.attemptId === attemptId);

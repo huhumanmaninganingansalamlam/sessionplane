@@ -414,7 +414,8 @@ test('agent-first stall packet persists without a live browser context', async t
 });
 
 
-test('an unsendable approved Continue becomes a durable actionless agent packet before POST', async t => {
+for (const method of ['refresh', 'reobserve'] as const) {
+  test('an unsent approved Continue resumes its existing due after ' + method, async t => {
   const env = fixture(t);
   const approval = JSON.stringify({
     contract: 'approved_continuation_v1', approvalRef: 'verified-original',
@@ -446,10 +447,12 @@ test('an unsendable approved Continue becomes a durable actionless agent packet 
   assert.equal(full.attempts[1]!.dispatchedAt, null);
   assert.equal(adapter.observed, 0);
   assert.equal(adapter.clicks, 0);
-  const refreshed = await gateway.refreshCurrent({
-    taskId: 'task-1', clientId: 'alice', decisionId: packet!.decisionId,
-    requestId: 'read-only-after-unsafe-send',
-  });
+  const request = { taskId: 'task-1', clientId: 'alice', decisionId: packet!.decisionId,
+    requestId: 'read-only-after-unsafe-send' };
+  const reobserve = packet!.controls.find(control => control.purpose === 'reobserve')!;
+  const run = () => method === 'refresh' ? gateway.refreshCurrent(request)
+    : gateway.decideCurrent({ ...request, actionRef: reobserve.actionRef });
+  const refreshed = await run();
   assert.equal(refreshed.kind, 'refresh_required');
   const resumed = env.store.tasks.readTaskAggregate('task-1', 'alice');
   assert.equal(resumed.attempts[1]!.state, 'planned');
@@ -458,12 +461,12 @@ test('an unsendable approved Continue becomes a durable actionless agent packet 
     row.timerId === 'continuation-agent-resume:' + packet!.decisionId);
   assert.equal(timer?.status, 'pending');
   assert.equal(timer?.contextJson, approval);
-  assert.deepEqual(await gateway.refreshCurrent({
-    taskId: 'task-1', clientId: 'alice', decisionId: packet!.decisionId,
-    requestId: 'read-only-after-unsafe-send',
-  }), refreshed, 'same read-only request must not schedule another timer');
+  assert.deepEqual(await run(), refreshed, 'same read-only request must not schedule another timer');
+  assert.equal(env.store.tasks.readTaskAggregate('task-1', 'alice').timers.filter(row =>
+    row.status === 'pending').length, 1);
   assert.equal(env.store.tasks.readTaskAggregate('task-1', 'alice').attempts.length, 2);
-});
+  });
+}
 
 test('an exact initial ACK with a foreign later turn requires agent judgment, not Continue', async t => {
   const env = fixture(t);
@@ -845,6 +848,13 @@ test('agent resume control resolves the same Task and triggers Core progress exa
     taskId: 'task-1', clientId: 'alice', attemptId: 'continue-1',
     externalTurnId: 'continue-turn-1',
   });
+  env.store.timers.scheduleTaskTimer({
+    taskId: 'task-1', clientId: 'alice', timerId: 'continuation-due:continue-1',
+    kind: 'continuation_due', dueAt: new Date(Date.now() - 1_000).toISOString(),
+    contextJson: JSON.stringify({ contract: 'approved_continuation_v1',
+      approvalRef: 'approved', message: '계속', intervalMs: 1_200_000, sourceAttemptId: 'continue-1' }),
+  });
+  env.store.timers.claimDueTaskTimers(new Date().toISOString());
   const resumed: string[] = [];
   const adapter = new FakeSemanticAdapter(env.store);
   const gateway = env.getGateway(adapter, async input => { resumed.push(input.mode); });

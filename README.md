@@ -139,11 +139,25 @@ rather than automatically resubmitted.
 
 ## Installation
 
-Use the matching package version after that release is published:
+Download the official package and check its GitHub build provenance before
+installing. Run these commands from the reviewed release checkout. For every
+release after v0.4.113, also complete [signature verification](docs/operations/release-signing.md)
+before installation. The earlier v0.4.113 release has GitHub provenance only.
 
-VERSION=0.4.113
-    npm install -g ./sessionplane-$VERSION.tgz
-    sessplane doctor --json
+```sh
+VERSION=0.4.114
+REPO=huhumanmaninganingansalamlam/sessionplane
+PACKAGE="sessionplane-$VERSION.tgz"
+gh release download "v$VERSION" --repo "$REPO" --pattern "$PACKAGE"
+gh attestation verify "$PACKAGE" --repo "$REPO" \
+  --signer-workflow "$REPO/.github/workflows/release.yml" \
+  --source-ref "refs/tags/v$VERSION" --source-digest "$(git rev-parse "v$VERSION^{commit}")" \
+  --deny-self-hosted-runners
+```
+
+After the required checks pass, install with `npm install -g "./$PACKAGE"`
+and run `sessplane doctor --json`. Use the [Core handover](docs/operations/core-handover.md)
+procedure for a running installation.
 
 ## Offline state rehearsal (synthetic or explicitly approved copy only)
 
@@ -227,7 +241,7 @@ For a clean committed dev candidate, run:
 This checks Core, Chromium, four background project tabs, installed tarball,
 offline migration and source/tree/package checksum. Its read-only live
 preflight does not restart or replace the existing Core. An L1/L2/L4
-candidate pass is not a live v15 Core pass or release approval. See
+candidate pass does not establish a live provider result or release approval. See
 docs/verification/sessionplane-candidate-acceptance-gates.md.
 
 ## Development

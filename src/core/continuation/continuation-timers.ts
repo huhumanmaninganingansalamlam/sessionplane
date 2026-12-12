@@ -61,7 +61,9 @@ export function reconcileOwner(services: ContinuationServices, taskId: string, c
     if (!latest) return;
     if (latest.state === 'acknowledged' && latest.acknowledgedAt !== null &&
         !full.results.some(result => result.attemptId === latest.attemptId)) {
-      armFromAck(services, full, clientId, latest, approved);
+      if (!full.timers.some(timer => timer.timerId === 'continuation-due:' + latest.attemptId)) {
+        armFromAck(services, full, clientId, latest, approved);
+      }
     }
     // Recover a claimed due timer after a crash before planning or rearming.
     // Skip missed slots rather than issuing a burst of historical Continue.
@@ -112,6 +114,9 @@ export function scheduleFreshFinalReview(services: ContinuationServices,
         full.results.some(result => result.attemptId === attemptId)) return;
     const latest = full.attempts.filter(attempt => attempt.kind !== 'stop').at(-1);
     if (latest?.attemptId !== attemptId) return;
+    if (full.timers.some(timer => timer.status === 'pending' &&
+        timer.timerId.startsWith('continuation-agent-wait:') &&
+        parseContinuationPolicy(timer.contextJson)?.sourceAttemptId === attemptId)) return;
     const fired = full.timers.filter(timer => timer.kind === CONTINUATION_TIMER_KIND &&
       timer.status === 'fired' &&
       parseContinuationPolicy(timer.contextJson)?.sourceAttemptId === attemptId).at(-1);

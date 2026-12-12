@@ -1,4 +1,5 @@
 import { resumeTaskAfterVerifiedDecision } from './decision-resume.ts';
+import { scheduleAgentContinuation } from '../continuation/continuation-effects.ts';
 import { randomUUID } from 'node:crypto';
 import type { AgentDecisionControl, AgentDecisionOutcome } from '../semantic-decision-gateway.ts';
 import type { ParsedDecisionEnvelope } from './decision-envelope.ts';
@@ -13,7 +14,33 @@ export async function executeTaskDecisionControl(services: DecisionServices, inp
     stored: ParsedDecisionEnvelope; control: AgentDecisionControl;
   }): Promise<AgentDecisionOutcome> {
     const normalized = input.input ?? null;
-    if (input.control.purpose === 'request_human') {
+    const mode = input.control.purpose;
+    if (mode === 'wait' || mode === 'resume') {
+      const outcome = { kind: 'performed',
+        effect: mode === 'wait' ? 'observation_resumed' : 'task_resumed' } as const;
+      try {
+        services.repository.decisions.resolveObservationControl({
+          ...input, outcomeJson: JSON.stringify(outcome),
+        }, now => { scheduleAgentContinuation(services.repository, { ...input, mode }, now); });
+      } catch {
+        const row = services.repository.tasks.readTaskAggregate(input.taskId, input.clientId)
+          .decisions.find(decision => decision.decisionId === input.decisionId);
+        if (row?.status === 'resolved') {
+          return replayDecisionOutcome(row.resolutionJson, {
+            requestId: input.requestId, actionRef: input.actionRef, inputValue: normalized,
+          });
+        }
+        return { kind: 'uncertain', reason: 'observation-control-not-committed' };
+      }
+      if (mode === 'resume') {
+        await resumeTaskAfterVerifiedDecision(services, {
+          taskId: input.taskId, clientId: input.clientId, attemptId: input.attemptId,
+          decisionId: input.decisionId, mode, recoveryReason: 'resume-scheduled-for-core-retry',
+        });
+      }
+      return outcome;
+    }
+    if (mode === 'request_human') {
       const nextDecisionId = randomUUID();
       const reason = 'agent-requested-human-assistance';
       const currentRevision = services.repository.tasks.getTask(input.taskId, input.clientId).revision;
@@ -77,7 +104,7 @@ export async function executeTaskDecisionControl(services: DecisionServices, inp
 
     let outcome: AgentDecisionOutcome;
     try {
-      switch (input.control.purpose) {
+      switch (mode) {
         case 'reobserve': {
           if (input.stored.packet.kind === 'model_choice' &&
               input.stored.packet.requestedModel &&
@@ -95,15 +122,12 @@ export async function executeTaskDecisionControl(services: DecisionServices, inp
             ...(input.stored.packet.requestedModel
               ? { modelIntent: input.stored.packet.requestedModel } : {}),
           });
+          if (packet === null && input.stored.packet.reason === 'managed-continuation-safe-send-unavailable') {
+            scheduleAgentContinuation(services.repository, { ...input, mode: 'reobserve' }, new Date().toISOString());
+          }
           outcome = { kind: 'refresh_required', packet };
           break;
         }
-        case 'wait':
-          outcome = { kind: 'performed', effect: 'observation_resumed' };
-          break;
-        case 'resume':
-          outcome = { kind: 'performed', effect: 'task_resumed' };
-          break;
         case 'cancel':
           services.repository.tasks.requestTaskCancellation(input.taskId, input.clientId);
           outcome = { kind: 'performed', effect: 'cancel_requested' };
@@ -121,13 +145,6 @@ export async function executeTaskDecisionControl(services: DecisionServices, inp
       });
     } catch {
       return { kind: 'uncertain', reason: 'decision-outcome-receipt-unavailable' };
-    }
-    if (input.control.purpose === 'wait' || input.control.purpose === 'resume') {
-      await resumeTaskAfterVerifiedDecision(services, {
-        taskId: input.taskId, clientId: input.clientId,
-        attemptId: input.attemptId, decisionId: input.decisionId,
-        mode: input.control.purpose, recoveryReason: 'resume-scheduled-for-core-retry',
-      });
     }
     return outcome;
   }

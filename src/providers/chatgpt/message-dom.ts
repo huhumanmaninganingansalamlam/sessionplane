@@ -1,4 +1,5 @@
 import type { Page } from 'playwright-core';
+import { createHash } from 'node:crypto';
 
 import { CHATGPT_SELECTORS } from './selectors.ts';
 
@@ -31,6 +32,17 @@ export function matchesSubmittedChatGptUser(
 
 export async function readChatGptMessages(page: Page, includeArtifacts = false): Promise<ChatGptMessage[]> {
   return (await readChatGptMessageObservation(page, includeArtifacts)).messages;
+}
+
+export async function verifyRenderedChatGptTurn(page: Page, expected: {
+  messageId: string; turnId: string; textHash: string;
+}): Promise<boolean> {
+  const users = (await readChatGptMessages(page)).filter(message => message.role === 'user');
+  const last = users.at(-1);
+  return !!last && users.filter(user => user.messageId === expected.messageId).length === 1 &&
+    matchesSubmittedChatGptUser(last, {
+      submittedUserMessageId: expected.messageId, submittedUserTurnId: expected.turnId,
+    }) && createHash('sha256').update(last.text).digest('hex') === expected.textHash;
 }
 
 /** Only a latest mounted assistant stream blocks a new, not-yet-anchored task. */

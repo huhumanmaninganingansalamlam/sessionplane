@@ -1,5 +1,13 @@
 import type { KernelTransactionContext } from './transaction-context.ts';
 
+export interface PageRecoveryAnchor {
+  readonly sessionId: string;
+  readonly generation: number;
+  readonly messageId: string;
+  readonly turnId: string;
+  readonly textHash: string;
+}
+
 export class PublicScanStore {
   readonly #context: KernelTransactionContext;
 
@@ -20,13 +28,47 @@ export class PublicScanStore {
         JOIN kernel_slots s ON s.project_id=t.project_id AND s.slot_id=t.slot_id
           AND s.revision=t.slot_revision AND s.active_task_id=t.task_id
         WHERE t.cancel_requested=0 AND t.state IN
-          ('working','uncertain','agent_input_required')
+          ('working','uncertain','agent_input_required','human_input_required')
           AND s.provider_key=?
         ORDER BY t.created_at,t.task_id`,
     ).all(providerKey) as Array<{
       taskId: string; projectId: string; slotId: string;
       slotRevision: number; providerConversationId: string | null;
     }>;
+  }
+
+  /** A replacement browser target must show the last acknowledged user turn.
+   * A planned Continue may follow that turn, an ambiguous POST may not. */
+  readPageRecoveryAnchor(owner: {
+    taskId: string; projectId: string; slotId: string;
+    slotRevision: number; providerConversationId: string | null;
+  }): PageRecoveryAnchor | null {
+    const row = this.#context.database.raw.prepare(
+      `SELECT b.session_id AS sessionId, b.generation, e.message_id AS messageId,
+          a.external_turn_id AS turnId, e.text_hash AS textHash
+        FROM kernel_tasks t
+        JOIN kernel_slots s ON s.active_task_id=t.task_id AND s.project_id=t.project_id
+          AND s.slot_id=t.slot_id AND s.revision=t.slot_revision
+        JOIN kernel_attempts a ON a.task_id=t.task_id
+        JOIN kernel_attempt_session_bindings b ON b.task_id=t.task_id
+          AND b.attempt_id=a.attempt_id AND b.provider_conversation_id=s.provider_conversation_id
+        JOIN kernel_dispatch_evidence e ON e.task_id=t.task_id AND e.attempt_id=a.attempt_id
+          AND e.provider_key=s.provider_key AND e.provider_conversation_id=s.provider_conversation_id
+        WHERE t.task_id=? AND t.project_id=? AND t.slot_id=? AND t.slot_revision=?
+          AND s.provider_conversation_id=? AND t.cancel_requested=0
+          AND t.state IN ('working','agent_input_required','human_input_required')
+          AND a.kind!='stop' AND a.state='acknowledged' AND a.external_turn_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM kernel_results r WHERE r.attempt_id=a.attempt_id)
+          AND NOT EXISTS (SELECT 1 FROM kernel_attempts later WHERE later.task_id=t.task_id
+            AND later.sequence>a.sequence AND NOT (later.kind='continuation'
+              AND later.state='planned' AND later.dispatched_at IS NULL))`,
+    ).get(owner.taskId, owner.projectId, owner.slotId, owner.slotRevision,
+      owner.providerConversationId);
+    if (!row || typeof row.sessionId !== 'string' || typeof row.generation !== 'number' ||
+        typeof row.messageId !== 'string' || typeof row.turnId !== 'string' ||
+        typeof row.textHash !== 'string') return null;
+    return { sessionId: row.sessionId, generation: row.generation, messageId: row.messageId,
+      turnId: row.turnId, textHash: row.textHash };
   }
 
   scanPendingPreparations(limit = 4): readonly {
